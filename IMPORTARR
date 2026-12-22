@@ -1,291 +1,857 @@
-# Bulk Import Script (currently) for SONARR but could work for RADARR too with a few tweaks.
-# Use api to determine media file (series, episode, season); output his first match on given criteria 
-# if "y" import files into destination folder, if "n" provide next match until no more matches left.
-# Supports dry-run, tmdbid, path mapping
-# to do: clean queue feature
-
 #!/usr/bin/env python3
-import argparse, re, requests
+"""
+Bulk Import für Sonarr und Radarr (API v3), z. B. für Unraid.
+Benötigt nur die Python-Standardbibliothek (ab 3.9).
+
+  sortarr.py sonarr /mnt/user/usenet/complete/tv     --dry-run
+  sortarr.py radarr /mnt/user/usenet/complete/movies --dry-run
+
+API-Keys kommen aus SONARR_API_KEY / RADARR_API_KEY, die Adressen optional aus
+SONARR_URL / RADARR_URL.
+
+Ablauf: Sonarr/Radarr scannt die Ordner selbst, nur bei unbekannten Titeln wird nachgefragt,
+dann Plan → Bestätigung → Import → Prüfung pro Datei.
+
+Path Mapping: wird automatisch erkannt. Das Skript vergleicht den Ordnerinhalt auf dem Host mit dem,
+was Sonarr/Radarr in seinem Container sieht (Namen und Änderungszeiten). PATH_MAP und --map-add
+sind nur noch Vorschläge, die zuerst geprüft werden.
+
+Episodennummern: Sonarr rechnet bei manchen Serien Szene-Nummern um (TheXEM), auch wenn ein Release
+schon die TVDB-Nummern verwendet. Weicht Sonarrs Zuordnung von der Nummer im Dateinamen ab, entscheiden
+die Episodentitel im Dateinamen. Ohne eindeutigen Titel wird die Datei übersprungen.
+
+Bibliotheksordner (Root Folders sowie Serien-/Filmordner) werden nie gescannt.
+
+Snapshot (JSON neben dem Skript bzw. in appdata, je App eine Datei):
+  - Scan-Ergebnisse je Ordner. Neu gescannt wird nur, wenn sich Dateien im Ordner, die zugehörige
+    Serie/der Film (vorhandene Datei, Profil, Pfad), Qualitätsprofile, Custom Formats oder die
+    App-Version geändert haben oder der Eintrag zu alt ist.
+  - Ergebnisse der Online-Suche und deine Zuordnungen unbekannter Titel.
+  - Bibliothek und Queue werden immer frisch gelesen (lokale, schnelle Abfragen).
+"""
+import argparse
+import difflib
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
-from time import sleep
 
-API_URL = "http://localhost:8989/api/v3"
-API_KEY = ""
-headers = {"X-Api-Key": API_KEY}
-
-# Host → Container
+# Host → Container (optional, wird sonst automatisch erkannt)
 PATH_MAP = {
     "/mnt/user/usenet/complete": "/data/complete",
     "/mnt/cache/usenet/complete": "/data/complete",
 }
+APPS = {
+    "sonarr": {"name": "Sonarr", "port": 8989, "media": "series", "list": "/series", "ext": "tvdbId",
+               "parsed": ("parsedEpisodeInfo", "seriesTitle"), "unknown": "includeUnknownSeriesItems"},
+    "radarr": {"name": "Radarr", "port": 7878, "media": "movie", "list": "/movie", "ext": "tmdbId",
+               "parsed": ("parsedMovieInfo", "movieTitle"), "unknown": "includeUnknownMovieItems"},
+}
+VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".wmv"}
+SKIP_PREFIXES = ("_unpack_", "_failed_", ".", "@")
+SCAN_TIMEOUT = 900  # die Dateien werden beim Scan analysiert, das kann dauern
+MAX_MATCHES = 8
 
-VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov"}
-PREFIX_RE  = re.compile(r"^(.*?)(S\d{1,2}E\d{1,2})", re.IGNORECASE)
+DAY = 86400
+TTL_SCAN = 7 * DAY
+TTL_REJECTED = DAY           # Ablehnungen können sich ohne sichtbare Änderung erledigen
+TTL_LOOKUP = 30 * DAY
+TTL_LOOKUP_EMPTY = DAY
+# Ablehnungen, die nur den Moment beschreiben, kommen nie in den Snapshot
+VOLATILE = re.compile(r"free space|unpack|title", re.I)
+SNAPSHOT_VERSION = 1
+FOLDER_MISMATCH = re.compile(r"(was|were) unexpected considering the .* folder name", re.I)
+XEM_UNCONFIRMED = re.compile(r"TheXEM", re.I)
+# S05E01-E02, S05E09E10, s01.02 – aber nicht S01.1080p
+NUMBERING = re.compile(r"(?<![a-z0-9])s(\d{1,2})(?!\d)[ ._-]*e?(\d{1,3})(?![\dpi])((?:[ ._]?-?[ ._]?e\d{1,3}(?!\d))*)", re.I)
+SAVE_INTERVAL = 30           # Sekunden zwischen Zwischenspeicherungen
+# Systemordner im Container, in denen nicht nach dem Import-Ordner gesucht wird
+SYSTEM_DIRS = {"app", "bin", "boot", "config", "dev", "etc", "home", "init", "lib", "lib64", "opt", "package",
+               "proc", "root", "run", "sbin", "srv", "sys", "tmp", "usr", "var", "command", "defaults"}
+
+
+class ApiError(Exception):
+    pass
+
+
+def digest(obj):
+    return hashlib.sha1(json.dumps(obj, sort_keys=True).encode()).hexdigest()
+
+
+# ---------- API ----------
+class Arr:
+    def __init__(self, kind, url, key):
+        self.kind = kind
+        self.__dict__.update(APPS[kind])
+        self.base = url.rstrip("/") + "/api/v3"
+        self.key = key
+        self.scans = self.online = 0
+
+    def call(self, method, path, params=None, body=None, timeout=60):
+        url = self.base + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        req = urllib.request.Request(
+            url, method=method,
+            data=None if body is None else json.dumps(body).encode(),
+            headers={"X-Api-Key": self.key, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors="replace")[:300]
+            raise ApiError(f"{method} {path}: HTTP {e.code} {detail}") from e
+        except OSError as e:  # URLError, Timeout, Verbindungsabbruch
+            raise ApiError(f"{method} {path}: {e}") from e
+        try:
+            return json.loads(raw) if raw else None
+        except ValueError as e:
+            raise ApiError(f"{method} {path}: Antwort ist kein JSON (URL/Base-Pfad prüfen)") from e
+
+    def get(self, path, /, timeout=60, **params):
+        return self.call("GET", path, params, timeout=timeout)
+
+    def scan(self, container_path):
+        self.scans += 1
+        return self.get("/manualimport", timeout=SCAN_TIMEOUT, folder=container_path,
+                        filterExistingFiles="true")
+
+    def queue(self):
+        """/queue ist paginiert: {page, pageSize, totalRecords, records: [...]}"""
+        out, page = [], 1
+        while True:
+            d = self.get("/queue", page=page, pageSize=200, **{self.unknown: "true"})
+            out += d["records"]
+            if not d["records"] or len(out) >= d["totalRecords"]:
+                return out
+            page += 1
+
+    def file_ids(self, media_id):
+        """{Ziel-ID: ID der vorhandenen Datei oder 0}, Ziel = Episode bzw. Film"""
+        if self.kind == "radarr":
+            return {media_id: self.get(f"/movie/{media_id}").get("movieFileId") or 0}
+        return {e["id"]: e.get("episodeFileId") or 0 for e in self.episodes(media_id)}
+
+    def episodes(self, series_id):
+        return self.get("/episode", seriesId=series_id)
+
+    def targets(self, item):
+        if self.kind == "radarr":
+            return [item["media"]["id"]] if item.get("media") else []
+        return [e["id"] for e in item.get("episodes") or []]
+
+
+# ---------- Bibliothek ----------
+class Library:
+    """Aktueller Stand der App. Liefert Signaturen, an denen der Snapshot Änderungen erkennt."""
+
+    def __init__(self, api, version):
+        self.api = api
+        self.all = api.get(api.list)
+        self.by_id = {m["id"]: m for m in self.all}
+        self.config = digest([version, api.get("/qualityprofile"), api.get("/customformat")])
+        self.ids_sig = digest(sorted(self.by_id))
+        self._files, self._episodes = {}, {}
+
+    def files(self, media_id):
+        if media_id not in self._files:
+            if self.api.kind == "radarr":  # steht schon in der Filmliste
+                self._files[media_id] = {media_id: self.by_id[media_id].get("movieFileId") or 0}
+            else:
+                self._files[media_id] = {e["id"]: e.get("episodeFileId") or 0 for e in self.episodes(media_id)}
+        return self._files[media_id]
+
+    def episodes(self, series_id):
+        if series_id not in self._episodes:
+            self._episodes[series_id] = self.api.episodes(series_id)
+        return self._episodes[series_id]
+
+    def signature(self, item):
+        if not item.get("media"):
+            return self.ids_sig  # unbekannt: neu prüfen, sobald die Bibliothek sich ändert
+        m = self.by_id.get(item["media"]["id"])
+        if not m:
+            return None
+        files = self.files(m["id"])
+        return digest([m.get("qualityProfileId"), m.get("path"), m.get("seriesType"),
+                       (m.get("statistics") or {}).get("totalEpisodeCount"),
+                       [files.get(t) for t in self.api.targets(item)]])
+
+
+# ---------- Snapshot ----------
+class Snapshot:
+    def __init__(self, path, api, config, refresh):
+        self.path, self.saved = path, time.time()
+        empty = {"version": SNAPSHOT_VERSION, "url": api.base, "config": config,
+                 "entries": {}, "lookups": {}, "choices": {}}
+        self.data = empty
+        if refresh or not path or not path.exists():
+            return
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            print(f"⚠️ Snapshot unlesbar, wird neu angelegt: {e}")
+            return
+        if old.get("version") == SNAPSHOT_VERSION and old.get("url") == api.base:
+            if old["config"] != config:
+                print("♻️ Profile, Custom Formats oder App-Version geändert: alles wird neu gescannt.")
+                old["entries"], old["config"] = {}, config
+            self.data = old
+
+    def valid(self, key, fingerprint, lib):
+        e = self.data["entries"].get(key)
+        if not e or e["fingerprint"] != fingerprint:
+            return None
+        ttl = TTL_SCAN
+        for i in e["items"]:
+            if i["sig"] != lib.signature(i):
+                return None
+            if i.get("media") and i["rejections"]:
+                ttl = TTL_REJECTED
+                if any(VOLATILE.search(r) for r in i["rejections"]):
+                    return None
+        return e["items"] if time.time() - e["at"] < ttl else None
+
+    def store(self, key, fingerprint, items):
+        # items wird bewusst per Referenz gehalten: spätere Zuordnungen landen so mit im Snapshot
+        self.data["entries"][key] = {"fingerprint": fingerprint, "at": time.time(), "items": items}
+
+    def prune(self, container_base, keep):
+        self.data["entries"] = {k: v for k, v in self.data["entries"].items()
+                                if k in keep or not is_under(k, container_base)}
+
+    def lookup(self, api, term):
+        """Online-Suche; gibt nur externe IDs zurück, der Abgleich mit der Bibliothek ist immer aktuell."""
+        key, hit = term.lower(), self.data["lookups"].get(term.lower())
+        if hit and time.time() - hit["at"] < (TTL_LOOKUP if hit["ids"] else TTL_LOOKUP_EMPTY):
+            return hit["ids"]
+        api.online += 1
+        ids = [r[api.ext] for r in api.get(f"{api.list}/lookup", term=term) if r.get(api.ext)]
+        self.data["lookups"][key] = {"at": time.time(), "ids": ids}
+        return ids
+
+    def save(self, force=True):
+        if not self.path or (not force and time.time() - self.saved < SAVE_INTERVAL):
+            return
+        self.saved = time.time()
+        data = dict(self.data)
+        data["entries"] = {k: {**e, "items": [{x: y for x, y in i.items() if x != "downloadId"}
+                                              for i in e["items"]]}
+                           for k, e in self.data["entries"].items()}
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError as e:
+            print(f"⚠️ Snapshot konnte nicht gespeichert werden: {e}")
+            self.path = None
+
 
 # ---------- helpers ----------
-def map_path_to_container(host_path: Path) -> str:
+def is_under(path, parent):
+    parent = parent.rstrip("/")
+    return path == parent or path.startswith(parent + "/")
+
+
+def to_container(host_path, mapping):
     s = str(host_path)
-    for hp, cp in PATH_MAP.items():
-        if s.startswith(hp):
-            m = s.replace(hp, cp, 1)
-            print(f"🔄 Path Mapping: {s} → {m}")
-            return m
-    print(f"⚠️ Kein Path Mapping gefunden für: {s}")
+    for hp in sorted(mapping, key=len, reverse=True):
+        if is_under(s, hp):
+            return mapping[hp].rstrip("/") + s[len(hp.rstrip("/")):]
     return s
 
-def sonarr_lookup(term, restrict_ids=None):
-    r = requests.get(f"{API_URL}/series/lookup", headers=headers, params={"term": term})
-    r.raise_for_status()
-    res = r.json()
-    if restrict_ids:
-        out = []
-        for x in res:
-            if (f"tvdb:{x.get('tvdbId')}" in restrict_ids) or (f"tmdb:{x.get('tmdbId')}" in restrict_ids):
-                out.append(x)
-        return out
-    return res
 
-def get_library_series_by_ids(tvdb_id=None, tmdb_id=None):
-    r = requests.get(f"{API_URL}/series", headers=headers)
-    r.raise_for_status()
-    for s in r.json():
-        if tvdb_id and s.get("tvdbId") == tvdb_id: return s
-        if tmdb_id and s.get("tmdbId") == tmdb_id: return s
+# ---------- Path Mapping ----------
+def host_listing(folder):
+    """{(Name, Änderungszeit)} aller Einträge auf dem Host"""
+    out = set()
+    for p in folder.iterdir():
+        try:
+            t = datetime.fromtimestamp(int(p.stat().st_mtime), timezone.utc)
+        except OSError:
+            continue
+        out.add((p.name, t.strftime("%Y-%m-%dT%H:%M:%S")))
+    return out
+
+
+def container_listing(api, folder):
+    r = api.get("/filesystem", path=folder.rstrip("/") + "/", includeFiles="true") or {}
+    dirs = [d["path"].rstrip("/") for d in r.get("directories") or []]
+    names = {(e["name"], (e.get("lastModified") or "")[:19])
+             for e in (r.get("directories") or []) + (r.get("files") or [])}
+    return names, dirs
+
+
+def detect_container_path(api, folder, guess, roots):
+    """Findet den Host-Ordner in der Sicht der App. None, wenn er dort nicht existiert."""
+    wanted = host_listing(folder)
+    if not wanted:
+        return None
+    seen = {}
+
+    def look(path):
+        if path not in seen:
+            seen[path] = container_listing(api, path)
+        names, dirs = seen[path]
+        # 80 %, falls sich währenddessen etwas ändert
+        return len(names & wanted) >= 0.8 * len(wanted), dirs
+
+    # 1. naheliegend: Mapping/gleicher Pfad, dann Ende des Host-Pfads unter jedem Ordner in "/"
+    top = [d for d in look("/")[1] if Path(d).name not in SYSTEM_DIRS]
+    parts = folder.parts[1:]
+    tails = ["/".join(parts[n:]) for n in range(len(parts))] + [""]
+    parents = [str(p) for r in roots for p in [Path(r), *Path(r).parents] if str(p) != "/"]
+    for path in dict.fromkeys([guess, *parents, *(f"{d}/{t}".rstrip("/") for d in top for t in tails)]):
+        if look(path)[0]:
+            return path
+    # 2. Breitensuche durch die eingebundenen Ordner, ohne die Bibliothek selbst
+    level = top
+    for _ in range(4):
+        following = []
+        for path in level:
+            if len(seen) > 500:
+                return None
+            hit, dirs = look(path)
+            if hit:
+                return path
+            if not any(is_under(path, r) for r in roots):
+                following += dirs
+        level = following
     return None
 
-def fetch_languages():
-    r = requests.get(f"{API_URL}/language", headers=headers)
-    r.raise_for_status()
-    langs = r.json()
-    # Map per Name (lower)
-    m = { (l.get("name") or "").lower(): l for l in langs }
-    # Falls „Original“/„Unknown“ anders benannt sind → auch lowercase-keys einmalig
-    for l in langs:
-        for k in ("englishName",):
-            v = (l.get(k) or "").lower()
-            if v and v not in m: m[v] = l
-    return langs, m
 
-def detect_language_objs(filename: str, lang_map: dict):
-    n = filename.lower()
-    if "german" in n or ".ger" in n or "german." in n:
-        key = "german"
-    elif "english" in n or ".eng" in n or "english." in n:
-        key = "english"
-    else:
-        key = "unknown"
-    # Rückgabe: Liste von Language-Objekten (nicht Strings!)
-    if key in lang_map:
-        return [lang_map[key]]
-    # robustes Fallback
-    for k in ("unknown", "original"):
-        if k in lang_map:
-            return [lang_map[k]]
-    # letztes Fallback – Sonarr mag kein null -> nimm Unknown-ähnlichstes
-    return [{"id": 0, "name": "Unknown"}]
-
-def find_episode(series_id: int, file_name: str):
-    m = re.search(r"[Ss](\d{1,2})[Ee](\d{1,2})", file_name)
-    if not m: return None, None, None
-    season, epnum = int(m.group(1)), int(m.group(2))
-    r = requests.get(f"{API_URL}/episode", headers=headers, params={"seriesId": series_id})
-    r.raise_for_status()
-    for ep in r.json():
-        if ep["seasonNumber"] == season and ep["episodeNumber"] == epnum:
-            return season, epnum, ep
-    return season, epnum, None
-
-def build_quality(file_name: str):
-    q = "Unknown"; n = file_name.lower()
-    if "2160p" in n or "4k" in n: q = "WEBDL-2160p"
-    elif "1080p" in n:           q = "WEBDL-1080p"
-    elif "720p"  in n:           q = "WEBDL-720p"
-    return {"quality": {"name": q}, "revision": {"version": 1, "real": 0, "isRepack": False}}
-
-def release_group_from_name(file_name: str):
-    m = re.search(r"-([A-Za-z0-9]+)(?:\.[^.]+)?$", file_name)
-    return m.group(1) if m else None
-
-def clean_queue(series_id: int = None, hint: str = None, remove_from_client: bool = True):
-    """
-    Entfernt passende Einträge aus Sonarrs Warteschlange.
-    - bevorzugt per seriesId
-    - fallback: Titel enthält hint (z. B. 'Bluey.2019')
-    """
+def explain_missing_mount(api, folder):
+    print(f"\n❌ {api.name} sieht den Ordner {folder} nicht, egal unter welchem Pfad.")
+    print(f"   Entweder ist er im {api.name}-Container nicht eingebunden, oder {api.name} darf ihn nicht lesen.")
     try:
-        r = requests.get(f"{API_URL}/queue", headers=headers)
-        r.raise_for_status()
-        items = r.json()
-    except Exception as e:
-        print(f"⚠️ Queue konnte nicht gelesen werden: {e}")
-        return
-
-    removed = 0
-    for it in items:
-        title = (it.get("title") or "").lower()
-        sid   = it.get("seriesId")
-        match = False
-
-        if series_id is not None and sid == series_id:
-            match = True
-        elif hint:
-            match = hint.lower() in title
-
-        if match:
-            qid = it["id"]
-            try:
-                requests.delete(
-                    f"{API_URL}/queue/{qid}",
-                    headers=headers,
-                    params={"removeFromClient": str(remove_from_client).lower()}
-                )
-                removed += 1
-            except Exception as e:
-                print(f"⚠️ Konnte Queue-Item {qid} nicht löschen: {e}")
-
-    if removed:
-        print(f"🧹 Queue aufgeräumt: {removed} Einträge entfernt.")
-    else:
-        print("🧹 Queue: nichts zu entfernen.")
+        ps = subprocess.run(["docker", "ps", "--format", "{{.Names}}\t{{.Image}}"],
+                            capture_output=True, text=True, timeout=15, check=True).stdout
+        names = [l.split("\t")[0] for l in ps.splitlines() if api.kind in l.lower()]
+        for name in names:
+            raw = subprocess.run(["docker", "inspect", "--format", "{{json .Mounts}}", name],
+                                 capture_output=True, text=True, timeout=15, check=True).stdout
+            print(f"   Eingebunden im Container '{name}':")
+            for m in json.loads(raw):
+                print(f"      {m.get('Source')} → {m.get('Destination')}")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    print(f"   Lösung: im Docker-Template von {api.name} einen Pfad hinzufügen, der {folder} enthält.")
 
 
-# ---------- core ----------
-def import_via_command(container_path: str, series: dict, episode: dict, quality: dict,
-                       import_mode: str, release_group: str, languages: list,
-                       clean_after: bool = True, queue_hint: str | None = None):
-    payload = {
-        "name": "manualImport",
-        "importMode": import_mode,
-        "files": [{
-            "path": container_path,
-            "seriesId": series["id"],
-            "episodeIds": [episode["id"]],
-            "quality": quality,
-            "languages": languages,
-            "releaseGroup": release_group
-        }]
+def protected_paths(api, lib):
+    roots = [r["path"].rstrip("/") for r in api.get("/rootfolder")]
+    return roots, [m["path"].rstrip("/") for m in lib.all if m.get("path")]
+
+
+def is_library(path, roots, media_paths):
+    """Bibliotheksordner, dessen Inhalt oder ein Ordner, der die Bibliothek enthält"""
+    return any(is_under(p, path) for p in roots + media_paths) or any(is_under(path, p) for p in media_paths)
+
+
+def find_entries(base, skip):
+    """Oberste Ebene: Release-Ordner und lose Videodateien, jeweils mit Fingerabdruck."""
+    out, library = [], []
+    for p in [base] if base.is_file() else sorted(base.iterdir()):
+        if p != base and p.name.lower().startswith(SKIP_PREFIXES):
+            continue
+        if skip(p):
+            library.append(p.name)
+            continue
+        files = [p] if p.is_file() else sorted(f for f in p.rglob("*") if f.is_file())
+        if any(f.suffix.lower() in VIDEO_EXTS for f in files):
+            stats = [(str(f.relative_to(base)), f.stat()) for f in files]
+            out.append((p, digest([[n, s.st_size, s.st_mtime_ns] for n, s in stats])))
+    if library:
+        print(f"🛡️ Bibliotheksordner ausgelassen: {', '.join(library)}")
+    return out
+
+
+def simplify(api, raw):
+    """Einheitliches, schlankes Format für Serien- und Filmdateien."""
+    m = raw.get(api.media)
+    return {
+        "path": raw["path"], "folderName": raw.get("folderName"), "size": raw.get("size") or 0,
+        "media": {"id": m["id"], "title": m["title"], "year": m.get("year")} if m and m.get("id") else None,
+        "episodes": [{k: e[k] for k in ("id", "seasonNumber", "episodeNumber")}
+                     for e in raw.get("episodes") or []],
+        "quality": raw.get("quality"), "qualityWeight": raw.get("qualityWeight") or 0,
+        "customFormatScore": raw.get("customFormatScore") or 0,
+        "languages": raw.get("languages") or [], "releaseGroup": raw.get("releaseGroup"),
+        "indexerFlags": raw.get("indexerFlags") or 0, "releaseType": raw.get("releaseType") or "unknown",
+        "rejections": [r["reason"] for r in raw.get("rejections") or []],
     }
 
-    print(f"🚀 POST /command → {Path(container_path).name}")
-    r = requests.post(f"{API_URL}/command", headers=headers, json=payload)
-    if r.status_code == 201:
-        print("✅ Manual-Import akzeptiert.")
-        if clean_after:
-            clean_queue(series_id=series["id"], hint=queue_hint, remove_from_client=True)
-        return True
-    else:
-        print(f"❌ Import fehlgeschlagen: {r.status_code}")
-        print(r.text[:400])
-        return False
+
+def label(item):
+    eps = item["episodes"]
+    if not eps:
+        return ""
+    return f"S{eps[0]['seasonNumber']:02d}" + "".join(f"E{e['episodeNumber']:02d}" for e in eps)
 
 
-def process_file(series: dict, host_file: Path, import_mode: str, dry_run: bool, lang_map: dict):
-    if host_file.suffix.lower() not in VIDEO_EXTS: return
-    if "sample" in host_file.name.lower(): return
+def media_name(m):
+    return f"{m['title']} ({m['year']})" if m.get("year") else m["title"]
 
-    print(f"\n🔄 Verarbeite {host_file.name}…")
-    cont_path = map_path_to_container(host_file)
 
-    season, epnum, ep = find_episode(series["id"], host_file.name)
-    if not ep:
-        if season and epnum:
-            print(f"❌ Episode S{season:02d}E{epnum:02d} nicht in Sonarr gefunden")
+def rank(i):
+    return i["qualityWeight"], i["customFormatScore"], i["size"]
+
+
+# ---------- scan ----------
+def scan(api, entries, mapping, snap, lib):
+    items, reused = [], 0
+    for n, (entry, fingerprint) in enumerate(entries, 1):
+        key = to_container(entry, mapping)
+        cached = snap.valid(key, fingerprint, lib)
+        if cached is not None:
+            reused += 1
+            items += cached
+            continue
+        print(f"🔍 [{n}/{len(entries)}] {entry.name}", flush=True)
+        try:
+            found = api.scan(key)
+            # Ordner mit unbekanntem Titel und >100 Dateien werden nicht geparst → einzeln nachholen
+            if len(found) > 100 and any(not i.get(api.media) and not i.get("rejections") for i in found):
+                print(f"   {len(found)} Dateien, werden einzeln gescannt …")
+                found = [r for i in found for r in ([i] if i.get(api.media) else api.scan(i["path"]))]
+            fresh = [simplify(api, i) for i in found]
+            for i in fresh:
+                i["sig"] = lib.signature(i)
+        except ApiError as e:
+            print(f"   ⚠️ {e}")
+            continue
+        if fresh:  # leer kann auch falsches Mapping heißen, daher nicht merken
+            snap.store(key, fingerprint, fresh)
+            snap.save(force=False)
+        items += fresh
+    print(f"📦 Snapshot: {reused} von {len(entries)} unverändert übernommen, {len(entries) - reused} gescannt")
+    return items
+
+
+def attach_downloads(items, queue):
+    """Ordnet Dateien ihrem Download zu. Gibt Pfade zurück, die noch in Arbeit sind."""
+    busy = set()
+    # längster outputPath zuerst, damit der genaueste Treffer gewinnt
+    queue = sorted((q for q in queue if q.get("outputPath") and q.get("downloadId")),
+                   key=lambda q: -len(q["outputPath"]))
+    for i in items:
+        for q in queue:
+            if is_under(i["path"], q["outputPath"]):
+                if q.get("trackedDownloadState") in ("downloading", "importing"):
+                    busy.add(i["path"])
+                elif q.get("trackedDownloadState") in ("importPending", "importBlocked"):
+                    i["downloadId"] = q["downloadId"]
+                break
+    return busy
+
+
+# ---------- unbekannte Titel ----------
+def parsed_title(api, item):
+    """Titel vom Parser der App, erst aus dem Dateinamen, dann aus dem Ordner."""
+    if "title" not in item:
+        item["title"] = None
+        p = Path(item["path"])
+        for name in (p.stem, p.parent.name):
+            info = (api.get("/parse", title=name) or {}).get(api.parsed[0]) or {}
+            if info.get(api.parsed[1]):
+                item["title"] = info[api.parsed[1]] + (f" {info['year']}" if info.get("year") else "")
+                break
+    return item["title"]
+
+
+def similarity(term, m):
+    names = [m["title"], m.get("originalTitle")] + [a.get("title") for a in m.get("alternateTitles") or []]
+    names = [n for n in names if n]
+    names += [f"{n} {m['year']}" for n in names if m.get("year")]
+    return max(difflib.SequenceMatcher(None, term.lower(), n.lower()).ratio() for n in names)
+
+
+def candidates(api, snap, term, media, online):
+    """Ähnliche Bibliothekstitel (inkl. Alternativtitel). Online nur, wenn lokal nichts klar passt."""
+    scored = sorted(((similarity(term, m), m) for m in media), key=lambda x: -x[0])
+    local = [m for s, m in scored if s >= 0.6]
+    hits = []
+    if online or not scored or scored[0][0] < 0.85:
+        by_ext = {m.get(api.ext): m for m in media}
+        try:
+            hits = [by_ext[x] for x in snap.lookup(api, term) if x in by_ext]
+        except ApiError as e:
+            print(f"   ⚠️ Online-Suche nicht möglich: {e}")
+    return list({m["id"]: m for m in hits + local}.values())[:MAX_MATCHES]
+
+
+def ask_media(api, snap, title, files, media):
+    print(f"\n🎬 Unbekannt: '{title}' ({len(files)} Dateien, z. B. {Path(files[0]['path']).name})")
+    term = title
+    while True:
+        cands = candidates(api, snap, term, media, online=term != title)
+        for n, m in enumerate(cands, 1):
+            print(f"   {n}) {media_name(m)}  {api.ext}:{m.get(api.ext)}")
+        if not cands:
+            print(f"   Kein Treffer für '{term}' in der Bibliothek.")
+        a = input("   Nummer, anderer Suchbegriff oder Enter zum Überspringen: ").strip()
+        if not a:
+            return None
+        if a.isdigit() and 1 <= int(a) <= len(cands):
+            return cands[int(a) - 1]
+        term = a
+
+
+def assign(api, items, media, lib, episode_ids=()):
+    """Lässt die App die Dateien mit fest vorgegebener Serie/Film (und Episoden) neu auswerten."""
+    body = []
+    for i in items:
+        b = {k: i[k] for k in ("path", "quality", "languages", "releaseGroup", "indexerFlags")}
+        b["downloadId"] = i.get("downloadId")
+        if api.kind == "sonarr":
+            b.update(seriesId=media["id"], episodeIds=list(episode_ids), releaseType=i["releaseType"])
         else:
-            print("❌ Konnte SxxExx nicht aus Dateinamen lesen")
-        return
+            b.update(movieId=media["id"])
+        body.append(b)
+    api.scans += len(items)
+    result = {r["path"]: r for r in api.call("POST", "/manualimport", body=body, timeout=SCAN_TIMEOUT)}
+    for i in items:
+        r = result[i["path"]]
+        r[api.media] = media
+        new = simplify(api, r)
+        for k in ("folderName", "size", "qualityWeight"):  # fehlen in dieser Antwort
+            new[k] = i[k]
+        i.update(new)
+        i["sig"] = lib.signature(i)
 
-    print(f"✅ Episode: {ep['title']} (ID: {ep['id']})")
-    quality = build_quality(host_file.name)
-    rg      = release_group_from_name(host_file.name)
-    langs   = detect_language_objs(host_file.name, lang_map)
 
-    if dry_run:
-        print(f"💡 DRY-RUN → path={cont_path}, epIds={[ep['id']]}, quality={quality['quality']['name']}, langs={[l['name'] for l in langs]}, rg={rg}, mode={import_mode}")
-        return
+def resolve_unknown(api, snap, items, lib, media, interactive):
+    groups = defaultdict(list)
+    for i in items:
+        if not i["media"]:
+            title = parsed_title(api, i)
+            if title:
+                groups[title].append(i)
+    open_titles = 0
+    allowed = {m["id"] for m in media}
+    for title, files in groups.items():
+        chosen = snap.data["choices"].get(title)
+        if chosen in allowed:
+            m = lib.by_id[chosen]
+            print(f"🔁 '{title}' → {media_name(m)} (gemerkte Zuordnung)")
+        elif interactive:
+            m = ask_media(api, snap, title, files, media)
+        else:
+            open_titles += 1
+            continue
+        if m:
+            try:
+                assign(api, files, m, lib)
+                snap.data["choices"][title] = m["id"]
+            except ApiError as e:
+                print(f"   ⚠️ {e}")
+    if open_titles:
+        print(f"⏭️ {open_titles} unbekannte Titel übersprungen (keine Rückfragen möglich).")
 
-    ok = import_via_command(cont_path, series, ep, quality, import_mode, rg, langs)
-    if ok:  print(f"🎉 Import angestoßen: {host_file.name} → {series['title']}")
-    else:   print(f"💥 Import gescheitert: {host_file.name}")
+
+# ---------- Episodennummern prüfen ----------
+def norm(text):
+    text = unicodedata.normalize("NFKD", text).lower()
+    return "".join(c for c in text if c.isascii() and c.isalnum())
+
+
+def file_numbers(name):
+    """(Staffel, {Episoden}, Rest des Namens) wie im Dateinamen geschrieben, sonst None"""
+    m = NUMBERING.search(name)
+    if not m:
+        return None
+    first, more = int(m[2]), [int(x) for x in re.findall(r"\d+", m[3])]
+    eps = {first, *more}
+    if len(more) == 1 and "-" in m[3] and more[0] > first:  # S01E01-E04 = Bereich
+        eps = set(range(first, more[0] + 1))
+    return int(m[1]), eps, name[m.end():]
+
+
+def mapped_numbers(item):
+    return {(e["seasonNumber"], e["episodeNumber"]) for e in item["episodes"]}
+
+
+def check_numbering(api, items, lib):
+    """Korrigiert Zuordnungen, bei denen Sonarr die Nummern im Dateinamen umgerechnet hat."""
+    fixed = 0
+    for i in items:
+        i.pop("unclear", None)
+        parsed = file_numbers(Path(i["path"]).stem) if i["media"] and i["episodes"] else None
+        if not parsed or i.get("verified"):
+            continue
+        season, eps, rest = parsed
+        literal, mapped = {(season, e) for e in eps}, mapped_numbers(i)
+        unconfirmed = any(XEM_UNCONFIRMED.search(x) for x in i["rejections"])
+        if literal == mapped and not unconfirmed:
+            continue
+        rest = norm(rest)
+        by_no = {(e["seasonNumber"], e["episodeNumber"]): e for e in lib.episodes(i["media"]["id"])}
+        in_name = {n for n in literal | mapped if n in by_no
+                   and len(norm(by_no[n].get("title") or "")) >= 5 and norm(by_no[n]["title"]) in rest}
+        if literal <= set(by_no) and 2 * len(in_name & literal) >= len(literal) and not in_name - literal:
+            if literal == mapped:  # Nummer stimmt, nur die TheXEM-Bestätigung fehlt
+                i["verified"] = True
+                continue
+            try:
+                assign(api, [i], lib.by_id[i["media"]["id"]], lib, [by_no[n]["id"] for n in sorted(literal)])
+                i["verified"] = True
+                fixed += 1
+            except ApiError as e:
+                i["unclear"] = f"Prüfung der Episodennummer fehlgeschlagen: {e}"
+        elif literal != mapped and (not in_name & mapped or in_name - mapped):
+            show = lambda ns: ", ".join(f"S{a:02d}E{b:02d}" for a, b in sorted(ns))
+            i["unclear"] = f"Nummer unklar: Dateiname sagt {show(literal)}, {api.name} sagt {show(mapped)}"
+    if fixed:
+        print(f"🔧 {fixed} Dateien: Episodennummer anhand der Episodentitel korrigiert")
+
+
+def open_rejections(i):
+    """Ablehnungsgründe ohne die, die nachweislich nicht zutreffen"""
+    parsed = file_numbers(Path(i["path"]).stem) if i["episodes"] else None
+    exact = parsed and {(parsed[0], e) for e in parsed[1]} == mapped_numbers(i)
+    return [r for r in i["rejections"]
+            if not (exact and FOLDER_MISMATCH.search(r)) and not (i.get("verified") and XEM_UNCONFIRMED.search(r))]
+
+
+# ---------- plan ----------
+def build_plan(api, items, busy, allowed, force):
+    ready, skipped = [], []
+    for i in items:
+        why = "; ".join(open_rejections(i))
+        if i["path"] in busy:
+            skipped.append((i, "Download/Import läuft noch"))
+        elif not i["media"]:
+            skipped.append((i, "Serie unbekannt" if api.kind == "sonarr" else "Film unbekannt"))
+        elif allowed is not None and i["media"]["id"] not in allowed:
+            skipped.append((i, "durch --ids ausgeschlossen"))
+        elif not api.targets(i):
+            skipped.append((i, why or "keine Episode erkannt"))
+        elif i.get("unclear"):
+            skipped.append((i, i["unclear"]))
+        elif why and (not force or "sample" in why.lower()):
+            skipped.append((i, why))
+        else:
+            ready.append(i)
+
+    # Mehrere Dateien für dasselbe Ziel: nur die beste, sonst überschreibt die letzte die vorige
+    plan, taken = [], set()
+    for i in sorted(ready, key=rank, reverse=True):
+        ids = set(api.targets(i))
+        if ids & taken:
+            skipped.append((i, "Duplikat, bessere Datei ist schon im Plan"))
+        else:
+            taken |= ids
+            plan.append(i)
+    plan.sort(key=lambda i: (i["media"]["title"], label(i)))
+    return plan, skipped
+
+
+def print_plan(plan, skipped, lib):
+    if skipped:
+        print(f"\n⏭️ Übersprungen ({len(skipped)}):")
+        reasons = defaultdict(list)
+        for i, why in skipped:
+            reasons[why].append(Path(i["path"]))
+        for why, paths in reasons.items():
+            print(f"   {why}:")
+            for p in sorted(paths):
+                # Ordner nur zeigen, wenn der Dateiname nichts über das Release verrät
+                odd = norm(p.name)[:5] != norm(p.parent.name)[:5]
+                print(f"      {p.parent.name + '/' if odd else ''}{p.name}")
+    print(f"\n📋 Import-Plan ({len(plan)}):")
+    last = None
+    for i in plan:
+        if i["media"]["id"] != last:
+            last = i["media"]["id"]
+            print(f"  {media_name(i['media'])}  → {lib.by_id[last].get('path')}")
+        names = sorted((l["name"] for l in i["languages"]), key=lambda n: (n != "German", n != "English"))
+        langs = "/".join(names[:3]) + (f" +{len(names) - 3}" if len(names) > 3 else "")
+        note = "  [Queue]" if i.get("downloadId") else ""
+        if open_rejections(i):
+            note += "  [erzwungen: " + "; ".join(open_rejections(i)) + "]"
+        quality = ((i["quality"] or {}).get("quality") or {}).get("name", "?")
+        ep = f"{label(i):<12} " if i["episodes"] else ""
+        print(f"    {ep}{quality:<14} {langs:<16} {Path(i['path']).name}{note}")
+
+
+# ---------- import ----------
+def wait_command(api, cmd):
+    while cmd["status"] in ("queued", "started"):
+        time.sleep(2)
+        cmd = api.get(f"/command/{cmd['id']}")
+    if cmd["status"] != "completed":
+        print(f"   ⚠️ Befehl endete mit Status '{cmd['status']}': {cmd.get('message') or ''}")
+
+
+def import_files(api, items, mode):
+    """Importiert gesammelt und gibt die Dateien zurück, die nicht übernommen wurden."""
+    ids = {i["media"]["id"] for i in items}
+    before = {k: v for m in ids for k, v in api.file_ids(m).items()}
+    files = []
+    for i in items:
+        f = {k: i[k] for k in ("path", "folderName", "quality", "languages", "releaseGroup", "indexerFlags")}
+        f["downloadId"] = i.get("downloadId")
+        if api.kind == "sonarr":
+            f.update(seriesId=i["media"]["id"], episodeIds=api.targets(i), releaseType=i["releaseType"])
+        else:
+            f.update(movieId=i["media"]["id"])
+        files.append(f)
+    wait_command(api, api.call("POST", "/command",
+                               body={"name": "ManualImport", "importMode": mode, "files": files}))
+    # "completed" heißt nur, dass der Befehl durchlief. Es zählt die neue Datei-ID je Episode/Film.
+    after = {k: v for m in ids for k, v in api.file_ids(m).items()}
+    return [i for i in items
+            if not all(after.get(t) and after[t] != before.get(t) for t in api.targets(i))]
+
 
 # ---------- CLI ----------
+def default_snapshot_dir():
+    here = Path(__file__).resolve().parent
+    appdata = Path("/mnt/user/appdata")
+    # /boot ist bei Unraid der USB-Stick, dort nicht laufend schreiben
+    if is_under(str(here), "/boot") and appdata.is_dir():
+        return appdata / "sortarr"
+    return here
+
+
 def parse_args():
-    ap = argparse.ArgumentParser(description="Sonarr CLI Manual Import (mit Languages)")
-    ap.add_argument("base", help="Basisordner")
-    ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--ids", help="Filter: tvdb:1234,tmdb:5678")
-    ap.add_argument("--copy", action="store_true", help="Kopieren statt Verschieben")
-    ap.add_argument("--map-add", help="host:container Mapping ergänzen")
-    ap.add_argument("--print-languages", action="store_true", help="Nur Languages anzeigen und beenden")
+    ap = argparse.ArgumentParser(description="Bulk Import für Sonarr und Radarr")
+    ap.add_argument("app", choices=sorted(APPS, reverse=True))
+    ap.add_argument("base", type=Path, help="Ordner mit fertigen Downloads (Host-Pfad)")
+    ap.add_argument("--dry-run", action="store_true", help="nur den Plan anzeigen")
+    ap.add_argument("--yes", action="store_true", help="ohne Rückfragen; unbekannte Titel werden übersprungen")
+    ap.add_argument("--force", action="store_true",
+                    help="auch abgelehnte Dateien importieren (kann bessere Dateien ersetzen!)")
+    ap.add_argument("--mode", choices=("auto", "move", "copy"), default="auto",
+                    help="auto: verschieben, aber Torrents im Seeding kopieren/hardlinken (Standard)")
+    ap.add_argument("--ids", help="nur diese Serien/Filme, z. B. tvdb:1234,tmdb:5678")
+    ap.add_argument("--map-add", action="append", default=[], metavar="HOST:CONTAINER",
+                    help="Mapping vorgeben, normalerweise unnötig")
+    ap.add_argument("--url", help="Standard: <APP>_URL oder http://localhost:<Port>")
+    ap.add_argument("--refresh", action="store_true",
+                    help="Snapshot verwerfen, inkl. gemerkter Zuordnungen, und alles neu abfragen")
+    ap.add_argument("--snapshot-dir", type=Path, default=default_snapshot_dir(),
+                    help="Ablageort des Snapshots (Standard: neben dem Skript, auf /boot: appdata/sortarr)")
     return ap.parse_args()
 
-def main():
-    args = parse_args()
-    base = Path(args.base)
-    restrict_ids = args.ids.split(",") if args.ids else None
-    import_mode  = "Copy" if args.copy else "Move"
 
-    if args.map_add:
-        hp, cp = args.map_add.split(":")
-        PATH_MAP[hp] = cp
-        print(f"➕ Mapping: {hp} → {cp}")
+def run(args):
+    env = args.app.upper()
+    key = os.environ.get(f"{env}_API_KEY")
+    if not key:
+        sys.exit(f"❌ Umgebungsvariable {env}_API_KEY fehlt (Settings → General).")
+    if not args.base.exists():
+        sys.exit(f"❌ {args.base} existiert nicht.")
+    interactive = sys.stdin.isatty() and not args.yes
+    if not (interactive or args.yes or args.dry_run):
+        sys.exit("❌ Kein Terminal: bitte --yes oder --dry-run angeben.")
 
-    print(f"📂 Scanning {base}…")
-    print(f"🔧 API: {API_URL}")
-    print("🗂️ Mappings:")
-    for h, c in PATH_MAP.items(): print(f"   {h} → {c}")
+    mapping = dict(PATH_MAP)
+    for m in args.map_add:
+        host, sep, cont = m.partition(":")
+        if not (host and sep and cont):
+            sys.exit(f"❌ Ungültiges Mapping: {m}")
+        mapping[host] = cont
 
-    # API check
-    requests.get(f"{API_URL}/system/status", headers=headers).raise_for_status()
-    print("✅ Sonarr API ok")
+    base = args.base.absolute()
+    url = args.url or os.environ.get(f"{env}_URL") or f"http://localhost:{APPS[args.app]['port']}"
+    api = Arr(args.app, url, key)
+    status = api.get("/system/status")
+    if status.get("appName", api.name).lower() != args.app:
+        sys.exit(f"❌ Unter {url} läuft {status['appName']}, nicht {api.name}.")
+    print(f"✅ {api.name} {status['version']}")
+    lib = Library(api, status["version"])
+    roots, media_paths = protected_paths(api, lib)
 
-    langs, lang_map = fetch_languages()
-    if args.print_languages:
-        print("🌐 Sonarr Languages:")
-        for l in langs: print(f"   id={l.get('id')}  name={l.get('name')}")
-        return
+    folder = base.parent if base.is_file() else base
+    if not any(folder.iterdir()):
+        print(f"📂 {base} ist leer.")
+        return 0
+    found = detect_container_path(api, folder, to_container(folder, mapping), roots)
+    if not found:
+        explain_missing_mount(api, folder)
+        return 1
+    mapping = {str(folder): found}
+    print(f"📂 {base} → {to_container(base, mapping)}  (geprüft)")
+    media, allowed = lib.all, None
+    if args.ids:
+        wanted = {x.strip().lower() for x in args.ids.split(",")}
+        media = [m for m in lib.all if {f"tvdb:{m.get('tvdbId')}", f"tmdb:{m.get('tmdbId')}"} & wanted]
+        allowed = {m["id"] for m in media}
+        if not media:
+            sys.exit("❌ Nichts in der Bibliothek passt zu --ids.")
 
-    cache = {}
-    for f in sorted(base.glob("**/*")):
-        if not f.is_file() or f.suffix.lower() not in VIDEO_EXTS: continue
-        if "sample" in f.name.lower(): continue
-        m = PREFIX_RE.match(f.name)
-        if not m:
-            print(f"❌ Keine Prefix-Treffer für {f.name}")
-            continue
-        prefix = m.group(1).rstrip(" ._-")
+    entries = find_entries(base, lambda p: is_library(to_container(p, mapping), roots, media_paths))
+    if not entries:
+        print("Keine Videodateien zum Importieren gefunden.")
+        return 0
+    snap = Snapshot(args.snapshot_dir / f"sortarr.{args.app}.json", api, lib.config, args.refresh)
+    snap.prune(to_container(base, mapping), {to_container(e, mapping) for e, _ in entries})
+    try:
+        items = scan(api, entries, mapping, snap, lib)
+        if not items:
+            print(f"\n⚠️ {api.name} sieht den Ordner, meldet aber keine importierbaren Dateien. "
+                  "Hinweise stehen dort unter System → Log Files.")
+            return 1
+        busy = attach_downloads(items, api.queue())
+        resolve_unknown(api, snap, [i for i in items if i["path"] not in busy], lib, media, interactive)
+        if api.kind == "sonarr":
+            check_numbering(api, [i for i in items if i["path"] not in busy], lib)
+    finally:
+        snap.save()
+    plan, skipped = build_plan(api, items, busy, allowed, args.force)
+    print_plan(plan, skipped, lib)
+    print(f"\n🌐 Datei-Scans: {api.scans}, Online-Suchen: {api.online}")
 
-        if prefix in cache:
-            print(f"🔁 Verwende gecachte Serie '{prefix}' → {cache[prefix]['title']}")
-            process_file(cache[prefix], f, import_mode, args.dry_run, lang_map)
-            continue
+    if args.dry_run or not plan:
+        print("💡 Nichts importiert." + (" (Dry-Run)" if args.dry_run else ""))
+        return 0
+    if interactive and input(f"{len(plan)} Dateien importieren (Modus {args.mode})? (y/n): ").strip().lower() != "y":
+        print("Abgebrochen.")
+        return 0
 
-        print(f"🔍 Suche Serie für Prefix: '{prefix}'")
-        results = sonarr_lookup(prefix, restrict_ids)
-        if not results:
-            print(f"❌ Keine Treffer für {f.name}")
-            continue
+    # Sonarr: ein Befehl pro Serie. Radarr: Blöcke zu 20 Filmen.
+    if api.kind == "sonarr":
+        by_media = defaultdict(list)
+        for i in plan:
+            by_media[i["media"]["id"]].append(i)
+        batches = [(media_name(g[0]["media"]), g) for g in by_media.values()]
+    else:
+        batches = [(f"Filme {n + 1}–{min(n + 20, len(plan))}", plan[n:n + 20]) for n in range(0, len(plan), 20)]
+    failed = []
+    for name, group in batches:
+        print(f"🚀 {name}: {len(group)} Dateien …", flush=True)
+        try:
+            bad = import_files(api, group, args.mode)
+        except ApiError as e:
+            print(f"   ⚠️ {e}")
+            bad = group
+        failed += bad
+        print(f"   ✅ {len(group) - len(bad)} importiert" + (f", ❌ {len(bad)} nicht bestätigt" if bad else ""))
 
-        chosen = None
-        for i, r in enumerate(results, 1):
-            title, year = r.get("title"), r.get("year")
-            tvdb_id, tmdb_id = r.get("tvdbId"), r.get("tmdbId")
-            print(f"\n🎬 Option {i}: {f.name}")
-            print(f"   Serie: {title} ({year})  TVDB:{tvdb_id} TMDB:{tmdb_id}")
-            ans = input("Ist das die richtige Serie? (y/n/s=skip): ").strip().lower()
-            if ans == "y":
-                lib = get_library_series_by_ids(tvdb_id, tmdb_id)
-                if not lib:
-                    print("❌ Serie nicht in der Library – bitte erst hinzufügen.")
-                    break
-                cache[prefix] = lib
-                chosen = lib
-                break
-            if ans == "s":
-                print(f"⏭️ Übersprungen: {f.name}")
-                break
+    print(f"\n🎉 Fertig: {len(plan) - len(failed)} importiert, {len(failed)} nicht bestätigt, {len(skipped)} übersprungen")
+    for i in failed:
+        print(f"   ❌ {i['path']}")
+    if failed:
+        print(f"   Gründe stehen in {api.name} unter System → Log Files.")
+    return 1 if failed else 0
 
-        if chosen:
-            process_file(chosen, f, import_mode, args.dry_run, lang_map)
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(run(parse_args()))
+    except ApiError as e:
+        sys.exit(f"❌ {e}")
+    except KeyboardInterrupt:
+        sys.exit("\nAbgebrochen. Ein bereits gesendeter Import läuft in Sonarr/Radarr weiter.")
